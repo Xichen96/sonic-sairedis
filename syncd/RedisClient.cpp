@@ -8,7 +8,25 @@
 #include "swss/logger.h"
 #include "swss/redisapi.h"
 
+#include <algorithm>
+
 using namespace syncd;
+
+namespace
+{
+constexpr size_t FDB_FLUSH_BATCH_SIZE = 256;
+
+const std::string fdbFlushBatchScript = R"(
+local removed = 0
+for _, key in ipairs(KEYS) do
+    if (ARGV[1] == "" or redis.call('HGET', key, 'SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID') == ARGV[1])
+        and (ARGV[2] == "1" or redis.call('HGET', key, 'SAI_FDB_ENTRY_ATTR_TYPE') == "SAI_FDB_ENTRY_TYPE_DYNAMIC") then
+        removed = removed + redis.call('DEL', key)
+    end
+end
+return removed
+)";
+}
 
 // vid and rid maps contains objects from all switches
 #define VIDTORID                    "VIDTORID"
@@ -25,9 +43,7 @@ RedisClient::RedisClient(
 {
     SWSS_LOG_ENTER();
 
-    std::string fdbFlushLuaScript = swss::loadLuaScript("fdb_flush.lua"); // TODO script must be updated to version 2
-
-    m_fdbFlushSha = swss::loadRedisScript(dbAsic.get(), fdbFlushLuaScript);
+    m_fdbFlushSha = swss::loadRedisScript(dbAsic.get(), fdbFlushBatchScript);
 }
 
 RedisClient::~RedisClient()
@@ -841,6 +857,30 @@ std::map<sai_object_id_t, swss::TableDump> RedisClient::getAsicView(
 }
 
 
+size_t RedisClient::flushFdbBatch(
+        _In_ const std::vector<std::string>& keys,
+        _In_ const std::string& port,
+        _In_ int flushStatic)
+{
+    SWSS_LOG_ENTER();
+
+    if (keys.empty() || keys.size() > FDB_FLUSH_BATCH_SIZE)
+    {
+        SWSS_LOG_THROW("invalid FDB flush batch size: %zu", keys.size());
+    }
+
+    std::vector<std::string> args = {"EVALSHA", m_fdbFlushSha, std::to_string(keys.size())};
+    args.reserve(keys.size() + 5);
+    args.insert(args.end(), keys.begin(), keys.end());
+    args.push_back(port);
+    args.push_back(std::to_string(flushStatic));
+
+    swss::RedisCommand command;
+    command.format(args);
+    swss::RedisReply reply(m_dbAsic.get(), command, REDIS_REPLY_INTEGER);
+    return static_cast<size_t>(reply.getReply<long long int>());
+}
+
 void RedisClient::processFlushEvent(
         _In_ sai_object_id_t switchVid,
         _In_ sai_object_id_t portVid,
@@ -861,8 +901,6 @@ void RedisClient::processFlushEvent(
     SWSS_LOG_NOTICE("received a flush port fdb event, portVid = %s, bvId = %s",
             sai_serialize_object_id(portVid).c_str(),
             sai_serialize_object_id(bvId).c_str());
-
-    // TODO script must be updated to version 2
 
     std::string pattern = (bvId == SAI_NULL_OBJECT_ID)
         ? (ASIC_STATE_TABLE ":SAI_OBJECT_TYPE_FDB_ENTRY:*")
@@ -895,15 +933,28 @@ void RedisClient::processFlushEvent(
 
     for (int flush_static: vals)
     {
-        swss::RedisCommand command;
+        do
+        {
+            int cursor = 0;
+            size_t removed = 0;
+            do
+            {
+                auto page = m_dbAsic->scan(cursor, pattern.c_str(), FDB_FLUSH_BATCH_SIZE);
+                cursor = page.first;
+                for (size_t offset = 0; offset < page.second.size(); offset += FDB_FLUSH_BATCH_SIZE)
+                {
+                    size_t count = std::min(FDB_FLUSH_BATCH_SIZE, page.second.size() - offset);
+                    std::vector<std::string> keys(
+                            page.second.begin() + offset, page.second.begin() + offset + count);
+                    removed += flushFdbBatch(keys, portStr, flush_static);
+                }
+            }
+            while (cursor != 0);
 
-        command.format(
-                "EVALSHA %s 3 %s %s %s",
-                m_fdbFlushSha.c_str(),
-                pattern.c_str(),
-                portStr.c_str(),
-                std::to_string(flush_static).c_str());
-
-        swss::RedisReply r(m_dbAsic.get(), command);
+            if (removed == 0)
+            {
+                break;
+            }
+        } while (true);
     }
 }
