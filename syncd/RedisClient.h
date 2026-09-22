@@ -172,6 +172,13 @@ namespace syncd
                     _In_ sai_object_id_t bvId,
                     _In_ sai_fdb_flush_entry_type_t type) override;
 
+        protected:
+
+            virtual size_t flushFdbBatch(
+                    _In_ const std::vector<std::string>& keys,
+                    _In_ const std::string& port,
+                    _In_ int flushStatic);
+
         private:
 
             std::map<sai_object_id_t, swss::TableDump> getAsicView(

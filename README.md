@@ -21,6 +21,15 @@ The SAI Redis provides a SAI redis service built on top of redis database. It co
 1) `SAI library` that puts SAI objects into the redis database.
 2) `syncd` that takes the SAI objects and puts them into the ASIC.
 
+### FDB flush processing
+
+FDB flush cleanup uses cursor-based discovery and atomic Lua batches of at most
+256 explicit keys, allowing Redis to serve other clients between batches.
+The existing syncd mutex continues to serialize ASIC-channel updates and FDB
+notifications throughout the flush. ZMQ asynchronous recording drains earlier
+writes before scanning. Each batch keeps its filtering and deletion atomic;
+existing flush-filter behavior is unchanged.
+
 ## Getting Started
 
 ### Install

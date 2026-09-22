@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <memory>
 #include <map>
 
@@ -72,6 +73,22 @@ protected:
         return metaKey;
     }
 
+    static sai_object_meta_key_t makeFdbMetaKey(uint32_t index)
+    {
+        sai_object_meta_key_t metaKey{};
+        metaKey.objecttype = SAI_OBJECT_TYPE_FDB_ENTRY;
+        auto& fdb = metaKey.objectkey.key.fdb_entry;
+        fdb.switch_id = 0x21000000000000;
+        fdb.bv_id = 0x2600000000fdba;
+        fdb.mac_address[0] = 0x02;
+        fdb.mac_address[1] = 0xf0;
+        fdb.mac_address[2] = 0x0d;
+        fdb.mac_address[3] = static_cast<uint8_t>((index >> 16) & 0xff);
+        fdb.mac_address[4] = static_cast<uint8_t>((index >> 8) & 0xff);
+        fdb.mac_address[5] = static_cast<uint8_t>(index & 0xff);
+        return metaKey;
+    }
+
     std::shared_ptr<swss::DBConnector> m_dbAsic;
     std::shared_ptr<ZmqRedisClient> m_redisClient;
 };
@@ -79,6 +96,35 @@ protected:
 TEST_F(ZmqRedisClientTest, isRedisEnabledReturnsTrue)
 {
     EXPECT_TRUE(m_redisClient->isRedisEnabled());
+}
+
+TEST_F(ZmqRedisClientTest, fdbFlushDrainsEarlierWritesAndPreservesLaterLearn)
+{
+    std::unordered_map<std::string, std::vector<swss::FieldValueTuple>> entries;
+    const std::vector<swss::FieldValueTuple> attrs = {
+        {"SAI_FDB_ENTRY_ATTR_TYPE", "SAI_FDB_ENTRY_TYPE_DYNAMIC"},
+        {"SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID", "oid:0x3a000000000001"},
+    };
+    for (uint32_t i = 0; i < 2048; ++i)
+        entries[sai_serialize_object_meta_key(makeFdbMetaKey(i))] = attrs;
+
+    m_redisClient->createAsicObjects(entries);
+    auto learned = makeFdbMetaKey(0);
+    m_redisClient->processFlushEvent(learned.objectkey.key.fdb_entry.switch_id,
+        SAI_NULL_OBJECT_ID, learned.objectkey.key.fdb_entry.bv_id,
+        SAI_FDB_FLUSH_ENTRY_TYPE_DYNAMIC);
+
+    const std::string pattern = "ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY:*oid:0x2600000000fdba*";
+    EXPECT_TRUE(m_dbAsic->keys(pattern).empty());
+
+    m_redisClient->createAsicObject(learned, attrs);
+    m_redisClient.reset();
+    auto keys = m_dbAsic->keys(pattern);
+    const std::string expected = "ASIC_STATE:" + sai_serialize_object_meta_key(learned);
+    EXPECT_EQ(keys.size(), 1u);
+    EXPECT_NE(std::find(keys.begin(), keys.end(), expected), keys.end());
+    for (const auto& key : keys)
+        m_dbAsic->del(key);
 }
 
 TEST_F(ZmqRedisClientTest, createAsicObjectWritesToRedis)

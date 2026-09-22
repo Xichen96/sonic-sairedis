@@ -109,3 +109,16 @@ void ZmqRedisClient::setAsicObject(
     auto kco = std::make_shared<swss::KeyOpFieldsValuesTuple>(key, HSET_COMMAND, values);
     m_asyncDbUpdater->update(kco);
 }
+
+void ZmqRedisClient::processFlushEvent(
+        _In_ sai_object_id_t switchVid,
+        _In_ sai_object_id_t portVid,
+        _In_ sai_object_id_t bvId,
+        _In_ sai_fdb_flush_entry_type_t type)
+{
+    SWSS_LOG_ENTER();
+
+    // The caller holds Syncd::m_mutex; drain earlier recordings before scanning.
+    m_asyncDbUpdater->flush();
+    RedisClient::processFlushEvent(switchVid, portVid, bvId, type);
+}
